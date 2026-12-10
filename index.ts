@@ -793,6 +793,18 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 		arm();
 		render();
 	});
+	// Compaction (/compact) and branch navigation (/tree) replace the session's
+	// active message prefix. Drop the pre-compaction / pre-branch wire payload and
+	// disarm so magic mode doesn't keep paying to warm an obsolete large prefix.
+	const dropStalePrefix = (_event: unknown, ctx: ExtensionContext) => {
+		captureRefs(ctx);
+		capturedPayload = undefined;
+		snapshot = undefined;
+		clearWarm();
+		render();
+	};
+	pi.on("session_compact", dropStalePrefix);
+	pi.on("session_tree", dropStalePrefix);
 	pi.on("session_start", (_event, ctx) => {
 		captureRefs(ctx);
 		lastWarmAt = lastTick = Date.now();

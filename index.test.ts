@@ -590,3 +590,31 @@ test("idle cap stops timer after maxIdleMs / break-even, logs skip, handles now/
 	handlers.get("session_shutdown")!({}, ctx);
 });
 
+test("session_compact and session_tree drop stale captured prefix until next real turn", async () => {
+	const { pi, handlers, commands } = makePi();
+	installCachew(pi);
+
+	const { ctx, statuses, notes } = makeCtx(0.5);
+	handlers.get("session_start")!({}, ctx);
+
+	// Capture a pre-compaction request -> ready to warm
+	handlers.get("before_provider_request")!({ payload: { inferenceConfig: { maxTokens: 100 } } }, ctx);
+	handlers.get("agent_end")!({}, ctx);
+	assert.ok(!lastDefined(statuses)?.includes("waiting for 1st turn"), `footer before compact: ${lastDefined(statuses)}`);
+
+	// Compact happens while idle -> old 250k prefix is dropped; footer returns to waiting
+	handlers.get("session_compact")!({}, ctx);
+	assert.ok(lastDefined(statuses)?.includes("waiting for 1st turn"), `footer after compact: ${lastDefined(statuses)}`);
+	await commands.get("cachew")!.handler("now", ctx);
+	assert.ok(notes.some((n) => n.includes("nothing to warm yet")), notes.join("\n"));
+
+	// Capture again, then navigate /tree -> also drops stale branch prefix
+	handlers.get("before_provider_request")!({ payload: { inferenceConfig: { maxTokens: 100 } } }, ctx);
+	handlers.get("agent_end")!({}, ctx);
+	assert.ok(!lastDefined(statuses)?.includes("waiting for 1st turn"));
+	handlers.get("session_tree")!({}, ctx);
+	assert.ok(lastDefined(statuses)?.includes("waiting for 1st turn"), `footer after tree: ${lastDefined(statuses)}`);
+
+	handlers.get("session_shutdown")!({}, ctx);
+});
+
