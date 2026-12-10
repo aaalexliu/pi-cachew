@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import cachew, { capOutputTokens, describeThinking, isCacheCold, CachewLogComponent, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS } from "./index.ts";
+import cachew, { capOutputTokens, describeThinking, isCacheCold, maxIdlePingsForModel, CachewLogComponent, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS } from "./index.ts";
 
 /**
  * Minimal recorder for the `pi` ExtensionAPI: captures the handlers and command
@@ -513,3 +513,52 @@ test("session pings are recorded and surface in the /cachew log overlay", async 
 
 	handlers.get("session_shutdown")!({}, ctx);
 });
+
+test("maxIdlePingsForModel caps idle pings by both break-even cost ratio and maxIdleMs", () => {
+	// Opus 4.8 / Sonnet 4.6 pricing: cacheWrite $6.25, cacheRead $0.50 -> (6.25 - 0.50) / 0.50 = 11.5 -> 11 pings
+	const opus48 = { cost: { input: 5, cacheWrite: 6.25, cacheRead: 0.5, output: 25 } } as any;
+	assert.equal(maxIdlePingsForModel(opus48, 240_000, 48 * 60_000, true), 11);
+
+	// Opus 5.5 pricing: cacheWrite $5.00, cacheRead $0.20 -> break-even 24 pings, capped by 48m / 4m = 12 pings
+	const opus55 = { cost: { input: 4, cacheWrite: 5, cacheRead: 0.2, output: 20 } } as any;
+	assert.equal(maxIdlePingsForModel(opus55, 240_000, 48 * 60_000, true), 12);
+
+	// Setting maxIdleMs: 0 disables the time cap while keeping break-even cap (or Infinity if autoBreakEven=false)
+	assert.equal(maxIdlePingsForModel(opus55, 240_000, 0, true), 24);
+	assert.equal(maxIdlePingsForModel(opus55, 240_000, 0, false), Infinity);
+});
+
+test("idle cap stops pinging after maxIdleMs / break-even and resumes on next real request", async () => {
+	const configPath = testConfigPath();
+	// 240s interval, 480s maxIdleMs -> cap of 2 idle pings
+	writeFileSync(configPath, JSON.stringify({ mode: "session", warmEveryMs: 240_000, maxIdleMs: 480_000, autoBreakEven: false }));
+
+	const { pi, handlers, commands, sent } = makePi();
+	cachew(pi as any, { configPath });
+
+	const { ctx, statuses } = makeCtx(0.5);
+	handlers.get("session_start")!({}, ctx);
+
+	// Ping 1 + Ping 2 succeed
+	await commands.get("cachew")!.handler("now", ctx);
+	handlers.get("message_end")!({ message: { role: "assistant", content: ".", usage: { cacheRead: 1000, cacheWrite: 0 } } });
+	await commands.get("cachew")!.handler("now", ctx);
+	handlers.get("message_end")!({ message: { role: "assistant", content: ".", usage: { cacheRead: 1000, cacheWrite: 0 } } });
+	assert.equal(sent.length, 2);
+	assert.ok(lastDefined(statuses)?.includes("idle cap (2 pings)"), `footer at cap: ${lastDefined(statuses)}`);
+
+	// Ping 3 is skipped because idle cap (2) is reached
+	await commands.get("cachew")!.handler("now", ctx);
+	assert.equal(sent.length, 2, "should not send a 3rd ping once idle cap is reached");
+
+	// A real user request resets idlePings -> warming resumes
+	handlers.get("before_provider_request")!({ payload: {} }, ctx);
+	handlers.get("agent_end")!({}, ctx);
+	assert.ok(!lastDefined(statuses)?.includes("idle cap"), `footer after real turn: ${lastDefined(statuses)}`);
+
+	await commands.get("cachew")!.handler("now", ctx);
+	assert.equal(sent.length, 3, "warming should resume after real user activity");
+
+	handlers.get("session_shutdown")!({}, ctx);
+});
+

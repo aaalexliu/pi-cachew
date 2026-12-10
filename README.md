@@ -405,7 +405,9 @@ Cachew reads user-level settings from `~/.pi/agent/cachew.json`. If the file is 
   "sessionPingText": ".",
   "coldSkipMarginMs": 20000,
   "wakeDriftMs": 5000,
-  "warmAnyModel": false
+  "warmAnyModel": false,
+  "maxIdleMs": 2880000,
+  "autoBreakEven": true
 }
 ```
 
@@ -421,6 +423,8 @@ Cachew reads user-level settings from `~/.pi/agent/cachew.json`. If the file is 
 | `maxConsecutiveMisses` | disable magic after this many cache-miss pings |
 | `sessionPingText` | what `session` mode sends |
 | `warmAnyModel` | `false` → only warm models with `cost.cacheRead > 0` |
+| `maxIdleMs` | stop idle pings after this much idle time (`0` = unlimited, default 48 min); resumes on next real turn |
+| `autoBreakEven` | also cap idle pings at `floor((cacheWrite - cacheRead) / cacheRead)` so cumulative pings never exceed 1 cold miss |
 
 ---
 
