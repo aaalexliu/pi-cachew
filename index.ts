@@ -117,6 +117,8 @@ type CachewConfig = {
 	coldSkipMarginMs: number;
 	wakeDriftMs: number;
 	warmAnyModel: boolean;
+	maxIdleMs: number;
+	autoBreakEven: boolean;
 };
 
 const CONFIG_PATH = join(homedir(), ".pi", "agent", "cachew.json");
@@ -131,6 +133,8 @@ const DEFAULT_CONFIG: CachewConfig = {
 	coldSkipMarginMs: 20_000,
 	wakeDriftMs: 5_000,
 	warmAnyModel: false,
+	maxIdleMs: 48 * 60_000,
+	autoBreakEven: true,
 };
 // SLEEP-AWARENESS: setTimeout freezes while the machine is asleep, so a laptop
 // nap longer than the TTL always expires the cache (unavoidable — the CPU is
@@ -151,6 +155,31 @@ const DEFAULT_CONFIG: CachewConfig = {
  */
 export function isCacheCold(lastWarmAtMs: number, nowMs: number, ttlMs: number, marginMs: number): boolean {
 	return nowMs - lastWarmAtMs >= ttlMs - marginMs;
+}
+
+/**
+ * Maximum number of keep-alive pings worth sending in one idle stretch before
+ * cumulative cacheRead ping costs would exceed a single cold cache-miss rewrite.
+ * Combines `maxIdleMs` (`0` = unlimited) with the model's break-even ratio
+ * `floor((missPrice - cacheRead) / cacheRead)` when `autoBreakEven` is enabled.
+ */
+export function maxIdlePingsForModel(
+	model: CurrentModel,
+	warmEveryMs: number,
+	maxIdleMs: number,
+	autoBreakEven: boolean,
+): number {
+	const timeCap = maxIdleMs > 0 && warmEveryMs > 0 ? Math.max(1, Math.floor(maxIdleMs / warmEveryMs)) : Infinity;
+	if (!autoBreakEven) return timeCap;
+	const readPrice = model?.cost?.cacheRead ?? 0;
+	const missPrice = (model?.cost?.cacheWrite ?? 0) > 0 ? (model?.cost?.cacheWrite ?? 0) : (model?.cost?.input ?? 0);
+	if (readPrice <= 0 || missPrice <= readPrice) return timeCap;
+	const breakEvenCap = Math.max(1, Math.floor((missPrice - readPrice) / readPrice + 1e-9));
+	return Math.min(timeCap, breakEvenCap);
+}
+
+function nonNegativeNumber(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 function positiveNumber(value: unknown, fallback: number): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
@@ -174,6 +203,8 @@ function loadConfig(path: string): CachewConfig {
 			coldSkipMarginMs: positiveNumber(raw.coldSkipMarginMs, DEFAULT_CONFIG.coldSkipMarginMs),
 			wakeDriftMs: positiveNumber(raw.wakeDriftMs, DEFAULT_CONFIG.wakeDriftMs),
 			warmAnyModel: typeof raw.warmAnyModel === "boolean" ? raw.warmAnyModel : DEFAULT_CONFIG.warmAnyModel,
+			maxIdleMs: nonNegativeNumber(raw.maxIdleMs, DEFAULT_CONFIG.maxIdleMs),
+			autoBreakEven: typeof raw.autoBreakEven === "boolean" ? raw.autoBreakEven : DEFAULT_CONFIG.autoBreakEven,
 		};
 	} catch {
 		return { ...DEFAULT_CONFIG };
@@ -487,6 +518,8 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 	let lastTick = Date.now();
 
 	let consecMisses = 0;
+	let idlePings = 0; // pings fired during the current idle stretch (reset on real activity)
+	let idleCapLogged = false; // log the idle-cap skip once per idle stretch
 	let pings = 0;
 	let hits = 0;
 	let coldSkips = 0; // pings deliberately skipped because the cache was already cold
@@ -499,9 +532,43 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 		nextPingAt = 0;
 	};
 
+	const currentIdleCap = () => maxIdlePingsForModel(currentModel, warmEveryMs, config.maxIdleMs, config.autoBreakEven);
+	const idleCapReached = () => idlePings >= currentIdleCap();
+	const resetIdleStretch = () => {
+		idlePings = 0;
+		idleCapLogged = false;
+	};
+
+	function recordIdleCapReached() {
+		if (idleCapLogged) return;
+		idleCapLogged = true;
+		const cap = currentIdleCap();
+		logPing({
+			outcome: "skip",
+			via: mode,
+			read: 0,
+			write: 0,
+			inTok: 0,
+			outTok: 0,
+			cost: 0,
+			text: `idle cap reached (${idlePings}/${cap} pings) — waiting for activity`,
+		});
+		if (debug)
+			ui?.notify(
+				`🥜 [debug] SKIP (${mode}) on ${currentModel?.id ?? "model"}: idle cap reached ` +
+					`(${idlePings}/${cap} pings). Waiting for real activity before warming again.`,
+				"info",
+			);
+	}
+
 	const arm = () => {
 		clearWarm();
 		if (!enabled || agentBusy) return;
+		if (idleCapReached()) {
+			recordIdleCapReached();
+			render();
+			return;
+		}
 		nextPingAt = Date.now() + warmEveryMs;
 		warmTimer = setTimeout(() => void warmPing(), warmEveryMs);
 		// unref like displayTimer: a pending keep-alive ping should never keep the
@@ -587,6 +654,7 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 		else if (agentBusy) mid = "active";
 		else if (mode === "magic" && !hasWarmTarget()) mid = "waiting for 1st turn";
 		else if (inFlight) mid = "pinging…";
+		else if (idleCapReached()) mid = `idle cap (${idlePings} pings) — waiting for activity`;
 		else if (nextPingAt) mid = `next ${Math.max(0, Math.ceil((nextPingAt - Date.now()) / 1000))}s`;
 		else mid = "ready";
 		ui.setStatus("cachew", `${tag} · ${mid} · hit rate ${rate()}% (${hits}/${pings})`);
@@ -640,8 +708,10 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 	pi.on("before_provider_request", (event, ctx) => {
 		captureRefs(ctx);
 		// Every real provider request (re)writes the cache prefix, regardless of
-		// mode — refresh the wall-clock anchor so the sleep-aware skip is accurate.
+		// mode — refresh the wall-clock anchor and reset the idle-ping counter unless
+		// this request was triggered by a session-mode keep-alive ping.
 		lastWarmAt = Date.now();
+		if (!sessionPingPending) resetIdleStretch();
 		if (mode !== "magic") return;
 		capturedPayload = event.payload;
 	});
@@ -694,6 +764,7 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 			},
 			text: msgText(event.message),
 		});
+		if (!agentBusy) arm();
 	});
 
 	pi.on("agent_start", () => {
@@ -718,6 +789,7 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 		capturedPayload = undefined;
 		snapshot = undefined;
 		consecMisses = 0;
+		resetIdleStretch();
 		arm();
 		render();
 	});
@@ -760,8 +832,17 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 			return render("cold — waiting for activity");
 		}
 
+		// Break-even / max-idle guard: stop pinging once cumulative ping cost in this
+		// idle stretch reaches the price of a single cold cache rewrite (or maxIdleMs).
+		if (idleCapReached()) {
+			clearWarm();
+			recordIdleCapReached();
+			return render();
+		}
+
 		if (mode === "session") {
 			// Just send a "." into history; the agent lifecycle re-arms the timer.
+			idlePings++;
 			sessionPingPending = true;
 			render("warming…");
 			pi.sendUserMessage(config.sessionPingText);
@@ -849,6 +930,7 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 			const msg = await stream.result();
 
 			pings++;
+			idlePings++;
 			const u: any = msg.usage;
 			const read = u?.cacheRead ?? 0;
 			const write = u?.cacheWrite ?? 0;
@@ -946,6 +1028,7 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 				case "on":
 					enabled = true;
 					consecMisses = 0;
+					resetIdleStretch();
 					arm();
 					ctx.ui.notify("🥜 Cachew enabled", "info");
 					break;
@@ -1029,6 +1112,15 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 						ctx.ui.notify(
 							"🥜 nothing to warm yet — magic mode needs one real turn first (send a prompt).",
 							"warning",
+						);
+						break;
+					}
+					if (idleCapReached()) {
+						const cap = currentIdleCap();
+						recordIdleCapReached();
+						ctx.ui.notify(
+							`🥜 idle cap reached (${idlePings}/${cap} pings) — waiting for activity (or /cachew on to resume)`,
+							"info",
 						);
 						break;
 					}
