@@ -40,9 +40,12 @@ across a day — every time you step away and come back — and it's real money
 spent re-loading context you never lost.
 
 Cachew's keep-alive ping is itself just a cache read — 600k × $0.50/M = **$0.30**
-every ~4 min (~$4.50/hr) — and each read resets the 5-min TTL, so coming back to
-the session stays in the $0.30 column. While you're actively working your own
-turns keep it warm for free; the ping only earns its keep across your idle gaps.
+every ~4 min (~$4.50/hr while active) — and each read resets the 5-min TTL, so
+coming back to the session stays in the $0.30 column. While you're actively
+working your own turns keep it warm for free; the ping only earns its keep
+across your idle gaps, and automatically pauses once cumulative idle pings reach
+the cost of one cold miss (11 pings / ~44 min on Opus 4.8, or `maxIdleMs`) until
+your next real turn.
 
 > **Honest caveat:** the *first* warm-up after a genuinely cold prefix still pays
 > one cache write to establish the entry. Cachew keeps an *already-warm* prefix

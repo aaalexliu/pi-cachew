@@ -528,36 +528,64 @@ test("maxIdlePingsForModel caps idle pings by both break-even cost ratio and max
 	assert.equal(maxIdlePingsForModel(opus55, 240_000, 0, false), Infinity);
 });
 
-test("idle cap stops pinging after maxIdleMs / break-even and resumes on next real request", async () => {
+test("idle cap stops timer after maxIdleMs / break-even, logs skip, handles now/reset, and resumes on real turn", async () => {
 	const configPath = testConfigPath();
-	// 240s interval, 480s maxIdleMs -> cap of 2 idle pings
-	writeFileSync(configPath, JSON.stringify({ mode: "session", warmEveryMs: 240_000, maxIdleMs: 480_000, autoBreakEven: false }));
+	// 15ms interval, 30ms maxIdleMs -> cap of 2 idle pings on the real timer path
+	writeFileSync(configPath, JSON.stringify({ mode: "session", warmEveryMs: 15, maxIdleMs: 30, autoBreakEven: false }));
 
 	const { pi, handlers, commands, sent } = makePi();
 	cachew(pi as any, { configPath });
 
-	const { ctx, statuses } = makeCtx(0.5);
+	const { ctx, statuses, notes, customFactories } = makeCtx(0.5);
 	handlers.get("session_start")!({}, ctx);
 
-	// Ping 1 + Ping 2 succeed
-	await commands.get("cachew")!.handler("now", ctx);
-	handlers.get("message_end")!({ message: { role: "assistant", content: ".", usage: { cacheRead: 1000, cacheWrite: 0 } } });
-	await commands.get("cachew")!.handler("now", ctx);
-	handlers.get("message_end")!({ message: { role: "assistant", content: ".", usage: { cacheRead: 1000, cacheWrite: 0 } } });
-	assert.equal(sent.length, 2);
+	const waitForSent = async (n: number) => {
+		const deadline = Date.now() + 500;
+		while (sent.length < n && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+		assert.equal(sent.length, n);
+	};
+	const completeSessionPing = () => {
+		handlers.get("agent_start")!({}, ctx);
+		handlers.get("before_provider_request")!({ payload: {} }, ctx);
+		handlers.get("message_end")!({ message: { role: "assistant", content: ".", usage: { cacheRead: 1000, cacheWrite: 0 } } });
+		handlers.get("agent_end")!({}, ctx);
+	};
+
+	// Timer ping 1 + timer ping 2 succeed; after ping 2 finishes, arm() hits the idle cap
+	await waitForSent(1);
+	completeSessionPing();
+	await waitForSent(2);
+	completeSessionPing();
 	assert.ok(lastDefined(statuses)?.includes("idle cap (2 pings)"), `footer at cap: ${lastDefined(statuses)}`);
 
-	// Ping 3 is skipped because idle cap (2) is reached
-	await commands.get("cachew")!.handler("now", ctx);
-	assert.equal(sent.length, 2, "should not send a 3rd ping once idle cap is reached");
+	// No 3rd timer ping fires
+	await new Promise((r) => setTimeout(r, 40));
+	assert.equal(sent.length, 2, "timer must not fire a 3rd ping once idle cap is reached");
 
-	// A real user request resets idlePings -> warming resumes
+	// /cachew log records why warming stopped on the normal timer path (without needing /cachew now)
+	await commands.get("cachew")!.handler("log", ctx);
+	const logOut = customFactories.at(-1)(null, fakeTheme, null, () => {}).render(120).join("\n");
+	assert.ok(logOut.includes("SKIP") && logOut.includes("idle cap reached (2/2 pings)"), `expected skip entry in log:\n${logOut}`);
+
+	// /cachew now at the cap reports "idle cap reached" (not "warming now") and does not inflate cold-skips
+	notes.length = 0;
+	await commands.get("cachew")!.handler("now", ctx);
+	assert.equal(sent.length, 2);
+	assert.ok(notes.some((n) => n.includes("idle cap reached (2/2 pings)")), `notes: ${notes.join("\n")}`);
+	assert.ok(!notes.some((n) => n.includes("warming now")), `must not say warming now at cap: ${notes.join("\n")}`);
+	await commands.get("cachew")!.handler("status", ctx);
+	assert.ok(notes.some((n) => n.includes("0 cold-skips")), `idle cap must not count as cold-skip: ${notes.join("\n")}`);
+
+	// /cachew reset resets stats without falsely showing "ready" while warming is still capped
+	await commands.get("cachew")!.handler("reset", ctx);
+	assert.ok(lastDefined(statuses)?.includes("idle cap (2 pings)"), `footer after reset at cap: ${lastDefined(statuses)}`);
+
+	// A real user request resets idlePings -> timer warming resumes automatically
+	handlers.get("agent_start")!({}, ctx);
 	handlers.get("before_provider_request")!({ payload: {} }, ctx);
 	handlers.get("agent_end")!({}, ctx);
 	assert.ok(!lastDefined(statuses)?.includes("idle cap"), `footer after real turn: ${lastDefined(statuses)}`);
-
-	await commands.get("cachew")!.handler("now", ctx);
-	assert.equal(sent.length, 3, "warming should resume after real user activity");
+	await waitForSent(3);
 
 	handlers.get("session_shutdown")!({}, ctx);
 });
