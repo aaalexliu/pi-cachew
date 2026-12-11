@@ -615,6 +615,15 @@ test("session_compact and session_tree drop stale captured prefix until next rea
 	handlers.get("session_tree")!({}, ctx);
 	assert.ok(lastDefined(statuses)?.includes("waiting for 1st turn"), `footer after tree: ${lastDefined(statuses)}`);
 
+	// Session mode also disarms on /compact and /tree (avoids cold-writing the new prefix for nobody)
+	await commands.get("cachew")!.handler("mode session", ctx);
+	handlers.get("agent_end")!({}, ctx);
+	assert.match(lastDefined(statuses) ?? "", /next \d+s/, `session footer before compact: ${lastDefined(statuses)}`);
+	handlers.get("session_compact")!({}, ctx);
+	assert.ok(lastDefined(statuses)?.includes("ready"), `session footer after compact: ${lastDefined(statuses)}`);
+	handlers.get("agent_end")!({}, ctx);
+	assert.match(lastDefined(statuses) ?? "", /next \d+s/, `session footer re-armed after real turn: ${lastDefined(statuses)}`);
+
 	handlers.get("session_shutdown")!({}, ctx);
 });
 

@@ -794,8 +794,10 @@ export default function (pi: ExtensionAPI, options: { configPath?: string } = {}
 		render();
 	});
 	// Compaction (/compact) and branch navigation (/tree) replace the session's
-	// active message prefix. Drop the pre-compaction / pre-branch wire payload and
-	// disarm so magic mode doesn't keep paying to warm an obsolete large prefix.
+	// active message prefix with an uncached one. Drop the pre-compaction /
+	// pre-branch wire payload and disarm in both modes: magic mode avoids
+	// replaying the obsolete large prefix, and session mode avoids sending "."
+	// to cold-write the new prefix for nobody until the next real user turn.
 	const dropStalePrefix = (_event: unknown, ctx: ExtensionContext) => {
 		captureRefs(ctx);
 		capturedPayload = undefined;
